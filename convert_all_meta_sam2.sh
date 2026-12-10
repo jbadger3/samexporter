@@ -1,3 +1,6 @@
+#!/bin/bash
+set -e
+
 echo "Converting all models..."
 
 echo "Converting SAM2-Hiera-Tiny models..."

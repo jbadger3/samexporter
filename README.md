@@ -44,6 +44,17 @@ cd samexporter
 pip install -e .
 ```
 
+For a local development environment with uv:
+
+```bash
+uv sync --extra dev
+```
+
+For SAM2 exports, include the `sam2` dependency group as described below.
+Add `--extra export` to install the optional ONNX simplifier; on macOS,
+`onnxsim==0.5.0` has a Python 3.12 wheel but requires a source build for
+Python 3.11, 3.13, and 3.14. That build may require a compatible CMake version.
+
 ---
 
 ## SAM / MobileSAM — Convert to ONNX
@@ -138,11 +149,14 @@ python -m samexporter.inference \
 
 ### 1. Download checkpoints
 
+From the repository root, download all eight SAM2 and SAM2.1 checkpoints:
+
 ```bash
-cd original_models && bash download_sam2.sh
+bash download_all_models.sh --sam2
 ```
 
-Or download manually:
+The script skips files already present. Without `--sam2`, it also downloads
+the other model families. The SAM2 files are:
 
 ```text
 original_models/
@@ -158,11 +172,29 @@ original_models/
 
 ### 2. Install SAM2 PyTorch package
 
+For a reproducible uv development environment, install the pinned upstream
+SAM2 package alongside the project:
+
+```bash
+# macOS or CPU-only export; omits the optional SAM2 CUDA extension
+SAM2_BUILD_CUDA=0 uv sync --extra dev --group sam2
+```
+
+For CUDA-enabled builds, omit `SAM2_BUILD_CUDA=0` and follow the
+[SAM2 installation instructions](https://github.com/facebookresearch/sam2/blob/main/INSTALL.md).
+The `sam2` group must be included on subsequent exact `uv sync` commands;
+otherwise uv removes it. To use the optional simplifier, add `--extra export`.
+
+Alternatively, install SAM2 separately into an activated pip environment:
+
 ```bash
 pip install git+https://github.com/facebookresearch/segment-anything-2.git
 ```
 
 ### 3. Export
+
+Activate the environment (`source .venv/bin/activate` on macOS/Linux), then
+run from the repository root:
 
 ```bash
 # Single model example (SAM2 Tiny)
@@ -186,6 +218,22 @@ python -m samexporter.export_sam2 \
 bash convert_all_meta_sam2.sh
 ```
 
+The batch script writes an encoder and decoder for each checkpoint to
+`output_models/` and stops on the first failed export. Add `--simplify` to a
+single-model export only after installing the optional simplifier.
+
+The SAM2 encoder export is prepared for the CoreML execution provider without
+changing its outputs. Hiera window partitioning is exported with rank-5 tensors,
+because CoreML rejects higher ranks. By default, the encoder is then saved after
+ONNX Runtime basic optimization, with Gemm weights stored transposed. This cuts
+CoreML `MLProgram` load time from tens of seconds to about one second, but
+makes the file roughly 25% larger. Pass `--no_coreml_optimize` to skip this
+step. `--precision fp16` converts the encoder to float16 with float32 inputs and
+outputs. It is faster on the CoreML GPU, but its results are close to FP32 rather
+than identical. The decoder export is unchanged. Re-export older SAM2 encoders to
+get these improvements; see
+[SAM2_COREML_OPTIMIZATION.md](SAM2_COREML_OPTIMIZATION.md) for measurements.
+
 ### 4. Run inference
 
 ```bash
@@ -200,6 +248,93 @@ python -m samexporter.inference \
 ```
 
 ![truck_sam2](https://raw.githubusercontent.com/vietanhdev/samexporter/main/sample_outputs/sam2_truck.png)
+
+When CoreML is available (macOS), SAM2 runs the encoder on CoreML by default,
+with `MLProgram` and `CPUAndGPU`, and the decoder on CPU. The decoder's
+variable number of prompt points cannot be compiled by `MLProgram`, and it
+takes only tens of milliseconds on CPU. On other systems, sessions request
+every available ONNX Runtime provider, as before. To place the encoder and
+decoder explicitly, use `--encoder_device` and `--decoder_device` (`cpu`,
+`coreml`, or `cuda`). For components on `coreml`, `--coreml_model_format`
+(`MLProgram` or `NeuralNetwork`) and `--coreml_compute_units` (`ALL`,
+`CPUOnly`, `CPUAndGPU`, or `CPUAndNeuralEngine`) override the `MLProgram` and
+`CPUAndGPU` defaults. For example:
+
+```bash
+python -m samexporter.inference \
+    --encoder_model output_models/sam2_hiera_tiny.encoder.onnx \
+    --decoder_model output_models/sam2_hiera_tiny.decoder.onnx \
+    --image images/truck.jpg \
+    --prompt images/truck_prompt.json \
+    --sam_variant sam2 \
+    --encoder_device cpu --decoder_device cpu \
+    --output output_images/sam2_truck.png
+```
+
+The requested and active providers for each session are logged. When a device
+is set explicitly or chosen by default on CoreML, an unavailable provider or a
+provider that fails to initialize is an error; ONNX Runtime does not silently
+retry the session on CPU. Operators a provider cannot run still execute on CPU
+within the session; use the benchmark's profiling to see where nodes executed.
+The same options are available in Python through
+`SegmentAnything2ONNX(..., encoder_device=..., decoder_device=...,
+encoder_coreml_options=..., decoder_coreml_options=...)`.
+
+### 5. Benchmark SAM2 exports
+
+From the repository root, use the local Python environment and export the
+models first. For example:
+
+```bash
+# CPU baseline and PyTorch export-wrapper comparison (requires the sam2 group)
+python benchmark.py --model sam2_hiera_tiny --compare-pytorch \
+    --case images/truck.jpg images/truck_point.json \
+    --case images/plants.png images/plants_box.json
+
+# CoreML encoder with a CPU decoder, compared with CPU ONNX
+python benchmark.py --model sam2.1_hiera_tiny \
+    --encoder-device coreml --decoder-device cpu \
+    --coreml-format NeuralNetwork --coreml-compute-units CPUAndGPU \
+    --compare-cpu
+```
+
+`--backend` sets the default for both components (`cpu`, `coreml`, or `cuda`);
+the individual device options override it. CoreML supports `MLProgram` and
+`NeuralNetwork` formats and `ALL`, `CPUOnly`, `CPUAndGPU`, or
+`CPUAndNeuralEngine` compute units. The benchmark uses the same provider
+selection as inference: an unavailable requested provider, or one that fails to
+initialize, is an error rather than a silent CPU retry. ONNX Runtime may still
+assign individual nodes to CPU; a separate profiling run reports the providers
+of executed nodes, and the benchmark also records CoreML's reported supported
+partitions and nodes. A requested accelerator that executes no nodes produces
+status `fallback`. With `--no-profile`, actual placement is unverified.
+Provider assignment does not identify which CoreML compute unit executed a
+node.
+
+Repeat `--case IMAGE PROMPT_JSON` for more inputs; without it the truck point
+example is used. Use `--encoder`, `--decoder`, and `--checkpoint` to override
+the default files, and `--threads`, `--warmups`, and `--repetitions` to control
+timing. `--compare-cpu` compares against the same ONNX files on CPU, or against
+`--reference-encoder`/`--reference-decoder` when given; `--coreml-option
+KEY=VALUE` (repeatable) passes further CoreML provider options such as
+`ModelCacheDirectory`. `--compare-pytorch` compares CPU ONNX with the PyTorch
+export wrappers and checkpoint. Comparisons cover encoder features,
+low-resolution mask logits, scores, selected mask index and thresholded-mask
+IoU. When the reference scores are tied within tolerance, either tied mask is
+accepted. The default tolerances
+are `--rtol 0.001 --atol 0.001 --min-mask-iou 0.99`; failed comparisons
+produce a nonzero exit status. These comparisons are not ground-truth accuracy.
+
+Each run saves a new JSON file in ignored `benchmarks/`, or at `--output PATH`
+(existing files are never overwritten). It includes file hashes, model
+signatures and operator counts, configuration, per-component load and inference
+timings, preprocessing/postprocessing and round-trip timings, correctness and
+any errors. Image file loading is excluded from round-trip timing. First
+inference is reported per case, but only the first case runs in a fresh session;
+OS and provider caches may already be warm. Profiling is performed separately
+on the first case, not during timed runs. See
+[SAM2_COREML_OPTIMIZATION.md](SAM2_COREML_OPTIMIZATION.md) for the baseline
+protocol and results.
 
 ---
 

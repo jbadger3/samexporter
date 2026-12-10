@@ -3,6 +3,11 @@
 
 set -e
 
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--sam2" ]; }; then
+    echo "Usage: bash download_all_models.sh [--sam2]" >&2
+    exit 2
+fi
+
 OUT_DIR="original_models"
 mkdir -p "$OUT_DIR"
 
@@ -12,12 +17,20 @@ download_file() {
     if [ -f "$dest" ]; then
         echo "  [SKIP] Already exists: $dest"
     else
+        local tmp
+        tmp=$(mktemp "${dest}.download.XXXXXX")
         echo "  Downloading $dest ..."
-        curl -L "$url" -o "$dest"
+        if curl -fL --retry 3 "$url" -o "$tmp" && mv "$tmp" "$dest"; then
+            :
+        else
+            rm -f "$tmp"
+            return 1
+        fi
         echo "  [OK] $dest"
     fi
 }
 
+if [ "$#" -eq 0 ]; then
 echo -e "
 === Segment Anything (SAM 1) ==="
 download_file "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth" "$OUT_DIR/sam_vit_h_4b8939.pth"
@@ -27,6 +40,7 @@ download_file "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.
 echo -e "
 === MobileSAM ==="
 download_file "https://github.com/ChaoningZhang/MobileSAM/raw/master/weights/mobile_sam.pt" "$OUT_DIR/mobile_sam.pt"
+fi
 
 echo -e "
 === Segment Anything 2 (SAM 2) ==="
@@ -41,6 +55,7 @@ download_file "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_h
 download_file "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_base_plus.pt" "$OUT_DIR/sam2.1_hiera_base_plus.pt"
 download_file "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_large.pt" "$OUT_DIR/sam2.1_hiera_large.pt"
 
+if [ "$#" -eq 0 ]; then
 echo -e "\n=== Segment Anything 3 (SAM 3) ==="
 # SAM3 is a zip file containing multiple components
 if [ -f "output_models/sam3/sam3_image_encoder.onnx" ]; then
@@ -51,6 +66,7 @@ else
     echo "  Extracting SAM3 models..."
     mkdir -p output_models/sam3
     unzip -o "$OUT_DIR/sam3_vit_h.zip" -d output_models/sam3
+fi
 fi
 
 echo -e "
