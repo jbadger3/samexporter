@@ -1,5 +1,7 @@
 import argparse
+import os
 import pathlib
+import tempfile
 from typing import Any
 
 import onnx
@@ -7,6 +9,34 @@ import torch
 from sam2.build_sam import build_sam2
 from sam2.modeling.sam2_base import SAM2Base
 from torch import nn
+
+from samexporter.sam2_graph_transforms import (
+    convert_to_float16,
+    optimize_for_coreml,
+    rank5_hiera_windows,
+)
+
+
+def postprocess_encoder(
+    path, coreml_optimize: bool = True, precision: str = "fp32"
+) -> None:
+    """Rewrite an exported encoder in place with the requested transforms."""
+    if precision not in ("fp32", "fp16"):
+        raise ValueError(f"Unsupported precision: {precision}")
+    path = pathlib.Path(path)
+    steps = []
+    if coreml_optimize:
+        steps.append(optimize_for_coreml)
+    if precision == "fp16":
+        steps.append(convert_to_float16)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".encoder-") as tmp:
+        current = path
+        for index, step in enumerate(steps):
+            output = pathlib.Path(tmp) / f"step{index}.onnx"
+            step(current, output)
+            current = output
+        if current != path:
+            os.replace(current, path)
 
 
 class SAM2ImageEncoder(nn.Module):
@@ -183,6 +213,26 @@ if __name__ == "__main__":
         help="Simplify the exported ONNX model",
     )
 
+    parser.add_argument(
+        "--no_coreml_optimize",
+        action="store_true",
+        help=(
+            "Skip offline ONNX Runtime basic optimization and Gemm weight "
+            "transposition of the encoder. These keep outputs unchanged and cut "
+            "CoreML MLProgram load time from tens of seconds to under two."
+        ),
+    )
+
+    parser.add_argument(
+        "--precision",
+        choices=("fp32", "fp16"),
+        default="fp32",
+        help=(
+            "Encoder weight/compute precision. fp16 keeps float32 inputs and "
+            "outputs and is faster on the CoreML GPU, but is not bit-exact."
+        ),
+    )
+
     args = parser.parse_args()
 
     input_size = (1024, 1024)
@@ -228,16 +278,18 @@ if __name__ == "__main__":
     high_res_feats_0, high_res_feats_1, image_embed = sam2_encoder(img)
 
     pathlib.Path(args.output_encoder).parent.mkdir(parents=True, exist_ok=True)
-    torch.onnx.utils.export(
-        sam2_encoder,
-        img,
-        args.output_encoder,
-        export_params=True,
-        opset_version=args.opset,
-        do_constant_folding=True,
-        input_names=["image"],
-        output_names=["high_res_feats_0", "high_res_feats_1", "image_embed"],
-    )
+    # Rank-5 window partitioning keeps every encoder tensor within CoreML limits.
+    with rank5_hiera_windows():
+        torch.onnx.utils.export(
+            sam2_encoder,
+            img,
+            args.output_encoder,
+            export_params=True,
+            opset_version=args.opset,
+            do_constant_folding=True,
+            input_names=["image"],
+            output_names=["high_res_feats_0", "high_res_feats_1", "image_embed"],
+        )
     print("Saved encoder to", args.output_encoder)
     if args.simplify:
         print("Simplifying encoder...")
@@ -248,6 +300,17 @@ if __name__ == "__main__":
         assert check, "Simplified ONNX model could not be validated"
         onnx.save(model_simp, args.output_encoder)
         print("Saved simplified encoder to", args.output_encoder)
+    if not args.no_coreml_optimize or args.precision != "fp32":
+        print(
+            f"Post-processing encoder (coreml_optimize={not args.no_coreml_optimize}, "
+            f"precision={args.precision})..."
+        )
+        postprocess_encoder(
+            args.output_encoder,
+            coreml_optimize=not args.no_coreml_optimize,
+            precision=args.precision,
+        )
+        print("Saved post-processed encoder to", args.output_encoder)
 
     sam2_decoder = SAM2ImageDecoder(sam2_model, multimask_output=multimask_output).cpu()
 

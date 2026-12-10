@@ -42,8 +42,9 @@ class TestSAMVariants(unittest.TestCase):
         masks = model.predict_masks(embedding, prompt)
         self.assertEqual(len(masks.shape), 4)
 
+    @patch("onnxruntime.get_available_providers", return_value=["CPUExecutionProvider"])
     @patch("onnxruntime.InferenceSession")
-    def test_sam2_logic(self, mock_session):
+    def test_sam2_logic(self, mock_session, _mock_providers):
         # Setup mock session
         mock_sess_instance = MagicMock()
         # Mock input details for SAM2 encoder

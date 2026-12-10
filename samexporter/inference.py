@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 import pathlib
 import sys
 
@@ -8,7 +9,11 @@ sys.path.append(".")
 import cv2
 import numpy as np
 
-from samexporter.sam2_onnx import SegmentAnything2ONNX
+from samexporter.sam2_onnx import (
+    COREML_OPTION_VALUES,
+    EXECUTION_PROVIDERS,
+    SegmentAnything2ONNX,
+)
 from samexporter.sam3_onnx import SegmentAnything3ONNX
 from samexporter.sam_onnx import SegmentAnythingONNX
 
@@ -71,7 +76,48 @@ argparser.add_argument(
     default="sam",
     help="Variant of SAM model. Options: sam, sam2, sam3",
 )
+for component in ("encoder", "decoder"):
+    argparser.add_argument(
+        f"--{component}_device",
+        choices=sorted(EXECUTION_PROVIDERS),
+        default=None,
+        help=f"SAM2 only: run the {component} on this device. By default, the "
+        "encoder runs on coreml and the decoder on cpu when CoreML is "
+        "available; otherwise all available ONNX Runtime providers are requested.",
+    )
+argparser.add_argument(
+    "--coreml_model_format",
+    choices=COREML_OPTION_VALUES["ModelFormat"],
+    default=None,
+    help="SAM2 only: CoreML model format for components on coreml (default: MLProgram)",
+)
+argparser.add_argument(
+    "--coreml_compute_units",
+    choices=COREML_OPTION_VALUES["MLComputeUnits"],
+    default=None,
+    help="SAM2 only: CoreML compute units for components on coreml "
+    "(default: CPUAndGPU)",
+)
 args = argparser.parse_args()
+
+devices = {"encoder": args.encoder_device, "decoder": args.decoder_device}
+coreml_options = {
+    key: value
+    for key, value in (
+        ("ModelFormat", args.coreml_model_format),
+        ("MLComputeUnits", args.coreml_compute_units),
+    )
+    if value is not None
+}
+if args.sam_variant != "sam2" and (any(devices.values()) or coreml_options):
+    argparser.error("device and CoreML options are only supported for sam2")
+if coreml_options and "coreml" not in devices.values():
+    argparser.error(
+        "CoreML options require --encoder_device or --decoder_device coreml"
+    )
+if args.sam_variant == "sam2":
+    logging.basicConfig(format="%(message)s")
+    logging.getLogger("samexporter.sam2_onnx").setLevel(logging.INFO)
 
 model = None
 if args.sam_variant == "sam":
@@ -83,6 +129,14 @@ elif args.sam_variant == "sam2":
     model = SegmentAnything2ONNX(
         args.encoder_model,
         args.decoder_model,
+        encoder_device=devices["encoder"],
+        decoder_device=devices["decoder"],
+        encoder_coreml_options=(
+            coreml_options if devices["encoder"] == "coreml" else None
+        ),
+        decoder_coreml_options=(
+            coreml_options if devices["decoder"] == "coreml" else None
+        ),
     )
 elif args.sam_variant == "sam3":
     model = SegmentAnything3ONNX(

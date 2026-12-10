@@ -1,4 +1,6 @@
+import logging
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import cv2
@@ -6,14 +8,177 @@ import numpy as np
 import onnxruntime
 from numpy import ndarray
 
+logger = logging.getLogger(__name__)
+
+EXECUTION_PROVIDERS = {
+    "cpu": "CPUExecutionProvider",
+    "coreml": "CoreMLExecutionProvider",
+    "cuda": "CUDAExecutionProvider",
+}
+# None marks a free-form value.
+COREML_OPTION_VALUES = {
+    "ModelFormat": ("MLProgram", "NeuralNetwork"),
+    "MLComputeUnits": ("ALL", "CPUOnly", "CPUAndGPU", "CPUAndNeuralEngine"),
+    "RequireStaticInputShapes": ("0", "1"),
+    "EnableOnSubgraphs": ("0", "1"),
+    "SpecializationStrategy": ("Default", "FastPrediction"),
+    "AllowLowPrecisionAccumulationOnGPU": ("0", "1"),
+    "ProfileComputePlan": ("0", "1"),
+    "ModelCacheDirectory": None,
+}
+# Measured fastest exact configuration for the encoder (SAM2_COREML_OPTIMIZATION.md).
+DEFAULT_COREML_OPTIONS = {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}
+
+
+def default_placement(
+    encoder_device: str | None,
+    decoder_device: str | None,
+    encoder_coreml_options: Mapping[str, str] | None = None,
+    decoder_coreml_options: Mapping[str, str] | None = None,
+) -> dict[str, tuple[str | None, dict[str, str] | None]]:
+    """Fill in default SAM2 component placement.
+
+    When CoreML is available, an unspecified encoder runs on CoreML and an
+    unspecified decoder on CPU: the decoder's dynamic point count cannot be
+    compiled by MLProgram. Components on CoreML get ``DEFAULT_COREML_OPTIONS``
+    for any option not given explicitly. Without CoreML, unspecified devices
+    keep requesting every available provider.
+    """
+    coreml = EXECUTION_PROVIDERS["coreml"] in onnxruntime.get_available_providers()
+    placement = {}
+    for component, device, options, fallback in (
+        ("encoder", encoder_device, encoder_coreml_options, "coreml"),
+        ("decoder", decoder_device, decoder_coreml_options, "cpu"),
+    ):
+        if device is None and coreml and not options:
+            device = fallback
+        if device == "coreml":
+            options = {**DEFAULT_COREML_OPTIONS, **(options or {})}
+        placement[component] = (device, options)
+    return placement
+
+
+def resolve_providers(
+    device: str | None = None, coreml_options: Mapping[str, str] | None = None
+) -> list:
+    """Return ONNX Runtime providers for a device.
+
+    ``device=None`` keeps the historical behaviour of requesting every available
+    provider. An explicit device must be available; accelerators keep CPU as a
+    per-node fallback for operators they do not support.
+    """
+    available = onnxruntime.get_available_providers()
+    if coreml_options and device != "coreml":
+        raise ValueError("CoreML options require device='coreml'")
+    if device is None:
+        return available
+    if device not in EXECUTION_PROVIDERS:
+        raise ValueError(
+            f"Unknown device {device!r}; expected one of {sorted(EXECUTION_PROVIDERS)}"
+        )
+    required = EXECUTION_PROVIDERS[device]
+    if required not in available:
+        raise RuntimeError(
+            f"Device {device!r} requires {required}; available providers: {available}"
+        )
+    if device == "cpu":
+        return [required]
+    provider = required
+    if coreml_options:
+        options = dict(coreml_options)
+        for key, value in options.items():
+            if key not in COREML_OPTION_VALUES:
+                raise ValueError(f"Unsupported CoreML option {key!r}")
+            allowed = COREML_OPTION_VALUES[key]
+            if allowed is None:
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f"CoreML {key} must be a non-empty string")
+            elif value not in allowed:
+                raise ValueError(
+                    f"Invalid CoreML {key} {value!r}; expected one of {allowed}"
+                )
+        provider = (required, options)
+    return [provider, EXECUTION_PROVIDERS["cpu"]]
+
+
+def create_session(
+    path,
+    device: str | None = None,
+    coreml_options: Mapping[str, str] | None = None,
+    session_options: onnxruntime.SessionOptions | None = None,
+) -> onnxruntime.InferenceSession:
+    """Create a session; with an explicit device, fail rather than letting ONNX
+    Runtime silently retry the whole session on CPU."""
+    providers = resolve_providers(device, coreml_options)
+    kwargs = {}
+    if session_options is not None:
+        kwargs["sess_options"] = session_options
+    if device is not None:
+        kwargs["enable_fallback"] = 0
+    session = onnxruntime.InferenceSession(path, providers=providers, **kwargs)
+    active = session.get_providers()
+    if device is not None and EXECUTION_PROVIDERS[device] not in active:
+        raise RuntimeError(
+            f"{path}: requested {EXECUTION_PROVIDERS[device]} is not active; "
+            f"active providers: {active}"
+        )
+    logger.info(
+        "%s: requested device=%s providers=%s; active providers=%s",
+        path,
+        device or "auto",
+        providers,
+        active,
+    )
+    return session
+
+
+def prompt_to_points(prompt):
+    points = []
+    labels = []
+    for mark in prompt:
+        if mark["type"] == "point":
+            points.append(mark["data"])
+            labels.append(mark["label"])
+        elif mark["type"] == "rectangle":
+            points.append([mark["data"][0], mark["data"][1]])
+            points.append([mark["data"][2], mark["data"][3]])
+            labels.append(2)
+            labels.append(3)
+    return np.array(points), np.array(labels)
+
 
 class SegmentAnything2ONNX:
     """Segmentation model using Segment Anything 2 (SAM2)"""
 
-    def __init__(self, encoder_model_path, decoder_model_path) -> None:
-        self.encoder = SAM2ImageEncoder(encoder_model_path)
+    def __init__(
+        self,
+        encoder_model_path,
+        decoder_model_path,
+        *,
+        encoder_device: str | None = None,
+        decoder_device: str | None = None,
+        encoder_coreml_options: Mapping[str, str] | None = None,
+        decoder_coreml_options: Mapping[str, str] | None = None,
+        session_options: onnxruntime.SessionOptions | None = None,
+    ) -> None:
+        placement = default_placement(
+            encoder_device,
+            decoder_device,
+            encoder_coreml_options,
+            decoder_coreml_options,
+        )
+        self.encoder = SAM2ImageEncoder(
+            encoder_model_path,
+            device=placement["encoder"][0],
+            coreml_options=placement["encoder"][1],
+            session_options=session_options,
+        )
         self.decoder = SAM2ImageDecoder(
-            decoder_model_path, self.encoder.input_shape[2:]
+            decoder_model_path,
+            self.encoder.input_shape[2:],
+            device=placement["decoder"][0],
+            coreml_options=placement["decoder"][1],
+            session_options=session_options,
         )
 
     def encode(self, cv_image: np.ndarray) -> list[np.ndarray]:
@@ -27,18 +192,7 @@ class SegmentAnything2ONNX:
         }
 
     def predict_masks(self, embedding, prompt) -> list[np.ndarray]:
-        points = []
-        labels = []
-        for mark in prompt:
-            if mark["type"] == "point":
-                points.append(mark["data"])
-                labels.append(mark["label"])
-            elif mark["type"] == "rectangle":
-                points.append([mark["data"][0], mark["data"][1]])  # top left
-                points.append([mark["data"][2], mark["data"][3]])  # bottom right
-                labels.append(2)
-                labels.append(3)
-        points, labels = np.array(points), np.array(labels)
+        points, labels = prompt_to_points(prompt)
 
         image_embedding = embedding["image_embedding"]
         high_res_feats_0 = embedding["high_res_feats_0"]
@@ -74,11 +228,15 @@ class SegmentAnything2ONNX:
 
 
 class SAM2ImageEncoder:
-    def __init__(self, path: str) -> None:
-        # Initialize model
-        self.session = onnxruntime.InferenceSession(
-            path, providers=onnxruntime.get_available_providers()
-        )
+    def __init__(
+        self,
+        path: str,
+        *,
+        device: str | None = None,
+        coreml_options: Mapping[str, str] | None = None,
+        session_options: onnxruntime.SessionOptions | None = None,
+    ) -> None:
+        self.session = create_session(path, device, coreml_options, session_options)
 
         # Get model info
         self.get_input_details()
@@ -144,11 +302,12 @@ class SAM2ImageDecoder:
         encoder_input_size: tuple[int, int],
         orig_im_size: tuple[int, int] = None,
         mask_threshold: float = 0.0,
+        *,
+        device: str | None = None,
+        coreml_options: Mapping[str, str] | None = None,
+        session_options: onnxruntime.SessionOptions | None = None,
     ) -> None:
-        # Initialize model
-        self.session = onnxruntime.InferenceSession(
-            path, providers=onnxruntime.get_available_providers()
-        )
+        self.session = create_session(path, device, coreml_options, session_options)
 
         self.orig_im_size = (
             orig_im_size if orig_im_size is not None else encoder_input_size
